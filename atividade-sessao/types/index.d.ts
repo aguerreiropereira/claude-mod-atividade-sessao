@@ -19,6 +19,10 @@ declare module 'claude-code' {
       ordem: Shaped<Ordem>
       // Verdadeiro: a lista esconde itens com ponto no começo, node_modules e __pycache__.
       ocultar: Shaped<boolean>
+      // Pastas extras incluídas com /pasta, em caminho absoluto, na ordem em que entraram.
+      extras: Shaped<string[]>
+      // Pasta extra aberta na lista. Vazio mostra a pasta de trabalho.
+      'raiz-ativa': Shaped<string>
     }
   }
 }

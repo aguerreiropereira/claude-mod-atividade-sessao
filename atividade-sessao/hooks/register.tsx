@@ -117,6 +117,25 @@ function relativo(raiz: string, absoluto: string): string | null {
     : null
 }
 
+// Último nome do caminho: o nome exibido no botão de cada pasta.
+function nomeDaPasta(caminho: string): string {
+  const limpo = barras(caminho).replace(/\/+$/, '')
+  const corte = limpo.lastIndexOf('/')
+
+  return corte >= 0 ? limpo.slice(corte + 1) || limpo : limpo
+}
+
+// Texto da menção: relativo à pasta de trabalho quando o arquivo fica nela.
+// Fora dela, vai o caminho completo, que o Claude Code também aceita.
+function caminhoDaMencao(cwd: string, absoluto: string): string {
+  return relativo(cwd, absoluto) ?? barras(absoluto)
+}
+
+// Caminho digitado no comando: tira aspas e barras no fim.
+function caminhoDigitado(texto: string): string {
+  return barras(texto.trim().replace(/^["']|["']$/g, '')).replace(/\/+$/, '')
+}
+
 // Texto de menção no formato do Claude Code: `@caminho `. Caminho com espaço
 // vai entre aspas. O espaço final deixa o cursor pronto para continuar.
 function mencao(relativoRaiz: string): string {
@@ -274,6 +293,21 @@ const ocultar = atom(
   { shape: 'ocultar-1' },
 )
 
+// Pastas extras adicionadas com `/pasta`, em caminho absoluto. A pasta de
+// trabalho da sessão vem sempre primeiro e não entra aqui.
+const extras = atom(
+  { plugin: 'atividade-sessao', key: 'extras' } as const,
+  [] as string[],
+  { shape: 'extras-1' },
+)
+
+// Pasta extra aberta na lista. Vazio mostra a pasta de trabalho.
+const raizAtiva = atom(
+  { plugin: 'atividade-sessao', key: 'raiz-ativa' } as const,
+  '',
+  { shape: 'raiz-ativa-1' },
+)
+
 // Linhas que a roda do mouse move de uma vez na lista de arquivos.
 const LINHAS_POR_ROLAGEM = 3
 
@@ -310,6 +344,11 @@ export const register: Register = on => {
       name: 'atividade',
       description: 'Abre o painel com as chamadas de ferramenta da sessão',
     })
+    await $.command.register({
+      name: 'pasta',
+      description:
+        'Mostra uma pasta extra no painel de arquivos: /pasta <caminho>, /pasta remover <caminho> ou /pasta para listar',
+    })
     void $.ui.open({ id: PAINEL, title: TITULO })
 
     return next(e)
@@ -319,6 +358,43 @@ export const register: Register = on => {
     await $.ui.open({ id: PAINEL, title: TITULO })
 
     return { text: 'Painel de atividade aberto.' }
+  })
+
+  on('command.run', { command: 'pasta' }, async ($, e) => {
+    const texto = e.args.trim()
+    const atuais = await read($, extras)
+
+    if (texto === '') {
+      return {
+        text:
+          atuais.length === 0
+            ? 'Nenhuma pasta extra no painel. Use /pasta <caminho> para incluir uma.'
+            : `Pastas extras no painel:\n${atuais.join('\n')}`,
+      }
+    }
+
+    const remocao = /^remover\s+/i.exec(texto)
+    if (remocao) {
+      const alvo = caminhoDigitado(texto.slice(remocao[0].length))
+      const existe = atuais.some(a => chave(a) === chave(alvo))
+      if (!existe) return { text: `Essa pasta não está no painel: ${alvo}` }
+      await update($, extras, lista => lista.filter(a => chave(a) !== chave(alvo)))
+
+      return { text: `Pasta removida do painel: ${alvo}` }
+    }
+
+    const caminho = caminhoDigitado(texto)
+    try {
+      await $.fs.list(caminho)
+    } catch {
+      return { text: `Não encontrei uma pasta em: ${caminho}` }
+    }
+    if (atuais.some(a => chave(a) === chave(caminho))) {
+      return { text: 'Essa pasta já está no painel.' }
+    }
+    await update($, extras, lista => [...lista, caminho])
+
+    return { text: `Pasta adicionada ao painel: ${caminho}` }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -378,13 +454,20 @@ export const register: Register = on => {
     const recentes = lista.slice(-RECENTES).reverse()
 
     // Lê a pasta a cada desenho. Cada chamada de ferramenta redesenha o painel.
-    const raiz = await $.session.cwd()
+    const cwd = await $.session.cwd()
+    const extrasAtuais = await read($, extras)
+    const ativaSalva = await read($, raizAtiva)
+    // Pasta de trabalho primeiro, depois as extras na ordem em que foram incluídas.
+    const raizes = [cwd, ...extrasAtuais]
+    // Se a extra aberta foi removida, o painel volta à pasta de trabalho.
+    const raiz =
+      ativaSalva !== '' && extrasAtuais.includes(ativaSalva) ? ativaSalva : cwd
 
     // Dados da sessão. Cada leitura que falha vira um valor vazio e não
     // derruba o painel. Os valores se atualizam quando o painel redesenha.
     const [modelo, raizProjeto, repo, uso, agora] = await Promise.all([
       $.session.model().catch(() => ''),
-      $.session.root().catch(() => raiz),
+      $.session.root().catch(() => cwd),
       $.session.repo().catch(() => null),
       $.session.usage().catch(() => null),
       $.clock.now(),
@@ -420,7 +503,13 @@ export const register: Register = on => {
     // borda e 1 de título. Os demais itens entram na soma de linhas fixas.
     // Linhas fixas: título e bordas (3), caminho (1), voltar (0 ou 1), campo de
     // pesquisa (1) e a linha dos botões de ordem e de ocultar (1).
-    const fixasArquivos = 3 + 1 + (caminho.length > 0 ? 1 : 0) + 1 + 1
+    const fixasArquivos =
+      3 +
+      1 +
+      (raizes.length > 1 ? 1 : 0) +
+      (caminho.length > 0 ? 1 : 0) +
+      1 +
+      1
     const fixasAlterados =
       3 + Math.max(alteradosVisiveis.length, 1) + (alteradosOcultos > 0 ? 1 : 0)
     const fixasAtividade = 3 + Math.max(recentes.length, 1)
@@ -491,9 +580,8 @@ export const register: Register = on => {
         $.ui.toast('Nada para mencionar.')
         return
       }
-      const rel = relativo(raiz, `${pasta}/${primeiro.name}`)
-      if (rel === null) return
-      mencionar(primeiro.kind === 'dir' ? `${rel}/` : rel)
+      const alvo = caminhoDaMencao(cwd, `${pasta}/${primeiro.name}`)
+      mencionar(primeiro.kind === 'dir' ? `${alvo}/` : alvo)
       // A caixa de texto se esvazia ao enviar. A pesquisa esvazia junto,
       // para o filtro não ficar ativo sem aparecer.
       void update($, busca, () => '')
@@ -522,6 +610,14 @@ export const register: Register = on => {
     // Entra em outra pasta. A pesquisa e a rolagem voltam ao começo.
     const abrirPasta = (novaTrilha: (t: string[]) => string[]) => {
       void update($, trilha, novaTrilha)
+      void update($, busca, () => '')
+      void update($, rolagem, () => 0)
+    }
+
+    // Troca a pasta de trabalho exibida pela extra escolhida. Volta ao topo dela.
+    const trocarRaiz = (nova: string) => {
+      void update($, raizAtiva, () => (nova === cwd ? '' : nova))
+      void update($, trilha, () => [])
       void update($, busca, () => '')
       void update($, rolagem, () => 0)
     }
@@ -687,6 +783,28 @@ export const register: Register = on => {
           <Text dimColor wrap="truncate-middle">
             {pasta}
           </Text>
+          {raizes.length > 1 && (
+            <Box>
+              {raizes.map((r, i) => (
+                <Button
+                  key={`raiz:${chave(r)}`}
+                  plain
+                  onPress={() => trocarRaiz(r)}
+                >
+                  <Text
+                    bold={r === raiz}
+                    color={r === raiz ? COR_ARQUIVOS : undefined}
+                    dimColor={r !== raiz}
+                    wrap="truncate-end"
+                  >
+                    {i === 0 ? '⌂ ' : '+ '}
+                    {nomeDaPasta(r)}
+                    {'   '}
+                  </Text>
+                </Button>
+              ))}
+            </Box>
+          )}
           {caminho.length > 0 && (
             <Button
               key="voltar"
@@ -783,7 +901,7 @@ export const register: Register = on => {
                   )
                 }
                 const mudou = chavesAlteradas.has(dele)
-                const rel = relativo(raiz, `${pasta}/${f.name}`)
+                const alvo = caminhoDaMencao(cwd, `${pasta}/${f.name}`)
 
                 return (
                   <Box justifyContent="space-between">
@@ -791,7 +909,7 @@ export const register: Register = on => {
                       <Button
                         key={`arq:${dele}`}
                         plain
-                        onPress={() => rel !== null && mencionar(rel)}
+                        onPress={() => mencionar(alvo)}
                       >
                         <Text>
                           {f.kind === 'file' ? iconeArquivo(f.name) : ICONE_LINK}{' '}
@@ -845,7 +963,7 @@ export const register: Register = on => {
             </Text>
           )}
           {alteradosVisiveis.map(abs => {
-            const rel = relativo(raiz, abs)
+            const rel = relativo(cwd, abs)
             // Largura que sobra para o caminho: o corpo do painel, menos a
             // borda, o recuo, o ícone com o espaço e 1 coluna de folga.
             const largura = Math.max(
